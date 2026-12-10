@@ -123,4 +123,76 @@ document.addEventListener('click',e=>{const b=e.target.closest('button[data-acti
 $('attendance').onchange=()=>{const next=Number($('attendance').value);if(![4,5,6,7].includes(next)||Object.values(states).some(s=>s.votes.length>next)){$('attendance').value=String(attendance);notify('기존 투표 수보다 인원을 줄일 수 없습니다. 해당 게임에서 재투표를 선택해 주세요.');return}attendance=next;render();notify('현재 투표 인원: '+attendance+'명')};
 $('castBtn').onclick=()=>go('cast');$('homeBtn').onclick=()=>go('home');$('tvBtn').onclick=()=>{tv=!tv;document.body.classList.toggle('tv',tv);$('tvBtn').setAttribute('aria-pressed',String(tv));$('tvBtn').textContent=tv?'▣ TV 모드 종료':'▣ TV 모드';opened=null;render()};$('fsBtn').onclick=fullscreen;
 document.addEventListener('keydown',e=>{if(e.ctrlKey||e.altKey||e.metaKey||e.repeat||['INPUT','TEXTAREA','SELECT','BUTTON','SUMMARY'].includes(e.target.tagName)||e.target.isContentEditable)return;if(e.key==='ArrowLeft'){e.preventDefault();move(-1)}else if(e.key==='ArrowRight'){e.preventDefault();move(1)}else if(e.key.toLowerCase()==='r')move('random');else if(e.key.toLowerCase()==='h')go('home');else if(e.key.toLowerCase()==='f')fullscreen()});render();
+
+/* Anonymous, room-scoped WebRTC voting. No profile data is transmitted. */
+const LIVE_CDN='https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
+const liveGames=new Set(['balance','court','limit','signal','redflag','choice','mind']);
+const randomHex=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+const validToken=x=>typeof x==='string'&&/^[a-f0-9]{32}$/.test(x);
+let livePeer=null,liveRoom=null,liveStatus='방을 만들면 참가 링크가 생성됩니다.',liveBusy=false,livePanelOpen=false,peerLoad=null;
+function loadPeer(){if(window.Peer)return Promise.resolve(window.Peer);if(peerLoad)return peerLoad;peerLoad=new Promise((resolve,reject)=>{const script=document.createElement('script');script.src=LIVE_CDN;script.async=true;script.onload=()=>{if(window.Peer)resolve(window.Peer);else reject(Error('연결 라이브러리를 불러오지 못했습니다.'))};script.onerror=()=>{script.remove();reject(Error('인터넷 연결 또는 CDN을 확인하세요.'))};document.head.appendChild(script)}).catch(e=>{peerLoad=null;throw e});return peerLoad}
+function currentPoll(){if(!liveGames.has(active))return null;const state=states[active],q=pool()[state.i],title=games.find(g=>g[0]===active)[2];switch(active){
+case'balance':return {title,question:q[0],options:q.slice(1)};
+case'court':return {title,question:q[0]+' — '+q[1]+(state.extra?' / 반전: '+q[2]:''),options:['무죄','집행유예','유죄']};
+case'limit':return {title,question:q,options:['0 · 절대 불가능','1 · 거의 불가능','2 · 상당히 불편','3 · 상황에 따라','4 · 대체로 가능','5 · 완전 가능']};
+case'signal':return {title,question:q,options:['그린라이트','착각입니다']};
+case'redflag':return {title,question:q[0],options:['그린 · 좋은 신호','옐로 · 상황에 따라','레드 · 주의 신호']};
+case'choice':return {title,question:q[0]+' — '+q[1],options:q.slice(2)};
+case'mind':return {title,question:q[0],options:q.slice(1)};
+default:return null}}
+function tally(p){const counts=p.options.map(()=>0);for(const v of p.votes.values())counts[v]++;return counts}
+function pollSnapshot(p,device){return p?{id:p.id,title:p.title,question:p.question,options:p.options,cap:p.cap,closed:p.closed,total:p.votes.size,counts:p.closed?tally(p):null,mine:p.votes.has(device)?p.votes.get(device):null}:null}
+function sendSafe(c,data){try{if(c.open)c.send(data)}catch{}}
+function liveBroadcast(){if(!liveRoom)return;for(const [device,c] of liveRoom.clients)sendSafe(c,{type:'state',poll:pollSnapshot(liveRoom.poll,device)});renderLive()}
+function recordVote(p,device,round,option){if(!p||p.id!==round||p.closed||!Number.isInteger(option)||option<0||option>=p.options.length)return '투표가 종료되었거나 다른 질문입니다.';if(p.votes.has(device))return '이미 투표했습니다.';if(p.votes.size>=p.cap)return '정해진 투표 인원이 모두 참여했습니다.';p.votes.set(device,option);return null}
+function hostConnection(c,room){let device=null;let approved=false;const expiry=setTimeout(()=>{if(!approved)c.close()},8000);
+c.on('data',msg=>{if(liveRoom!==room||!msg||typeof msg!=='object')return;
+if(!approved){if(msg.type!=='join'||msg.secret!==room.secret||!validToken(msg.device)){c.close();return}device=msg.device;const previous=room.clients.get(device);if(!previous&&room.clients.size>=7){sendSafe(c,{type:'error',message:'이 방의 연결 인원이 가득 찼습니다.'});c.close();return}approved=true;clearTimeout(expiry);room.clients.set(device,c);if(previous&&previous!==c)previous.close();liveBroadcast();return}
+if(room.clients.get(device)!==c)return;
+if(msg.type==='vote'){const error=recordVote(room.poll,device,msg.round,msg.option);if(error)sendSafe(c,{type:'error',message:error,poll:pollSnapshot(room.poll,device)});liveBroadcast()}
+if(msg.type==='sync')sendSafe(c,{type:'state',poll:pollSnapshot(room.poll,device)});
+});c.on('close',()=>{clearTimeout(expiry);if(device&&room.clients.get(device)===c){room.clients.delete(device);if(liveRoom===room)renderLive()}});c.on('error',()=>{if(device&&room.clients.get(device)===c){room.clients.delete(device);if(liveRoom===room)renderLive()}})}
+async function startLive(){if(liveBusy||liveRoom)return;liveBusy=true;liveStatus='연결 서버에 접속 중…';renderLive();try{const Peer=await loadPeer(),id='afterhours-'+randomHex(),room={id,secret:randomHex(),clients:new Map(),poll:null};const peer=new Peer(id,{debug:0});livePeer=peer;let ready=false;
+const timeout=setTimeout(()=>{if(livePeer===peer&&!ready){peer.destroy();livePeer=null;liveBusy=false;liveStatus='연결 시간 초과. 인터넷을 확인하고 다시 시도하세요.';renderLive()}},20000);
+peer.on('open',()=>{if(livePeer!==peer)return;ready=true;clearTimeout(timeout);liveBusy=false;liveRoom=room;liveStatus='방이 열렸습니다. 참가 링크를 공유하세요.';renderLive()});peer.on('connection',c=>{if(liveRoom===room)hostConnection(c,room);else c.close()});
+peer.on('error',e=>{if(livePeer!==peer)return;liveStatus='연결 오류: '+String(e.type||'network')+' · 필요하면 방을 다시 열어 주세요.';if(!ready){clearTimeout(timeout);liveBusy=false;livePeer=null;peer.destroy()}renderLive()});
+peer.on('disconnected',()=>{if(livePeer===peer){liveStatus='신호 서버 연결이 끊겼습니다. 기존 연결은 유지될 수 있습니다.';try{peer.reconnect()}catch{}renderLive()}});peer.on('close',()=>{if(livePeer===peer){clearTimeout(timeout);livePeer=null;liveRoom=null;liveBusy=false;liveStatus='방 연결이 종료되었습니다.';renderLive()}});
+}catch(e){liveBusy=false;liveStatus=e.message;renderLive()}}
+function endLive(){const p=livePeer;livePeer=null;liveRoom=null;liveBusy=false;try{p?.destroy()}catch{}liveStatus='방을 종료했습니다. 투표는 저장하지 않습니다.';renderLive()}
+function shareLink(room){const u=new URL(location.href);u.search='';u.hash='join='+room.id+'.'+room.secret;return u.toString()}
+function renderLive(){const el=$('livePanel');if(!el)return;el.hidden=!livePanelOpen;if(!livePanelOpen)return;const room=liveRoom,p=room?.poll,source=currentPoll();let html='<div class="meta">ON AIR · LIVE VOTING</div><h2>스마트폰 익명 투표</h2><p class="live-status">'+esc(liveStatus)+'</p>';
+if(!room){html+='<button class="primary" data-live="start" '+(liveBusy?'disabled':'')+'>방 만들기</button><p class="sub">인터넷과 WebRTC가 필요합니다. 연결 실패 시 기존 수동 투표를 이용하세요.</p>'}else{html+='<label for="liveLink">참가 링크 · 초대받은 사람만 공유</label><input id="liveLink" readonly value="'+esc(shareLink(room))+'"><div class="controls"><button data-live="copy">참가 링크 복사</button><button data-live="end">방 종료</button></div><p class="live-status">연결된 스마트폰 '+room.clients.size+'대 · 현재 설정 '+attendance+'명</p>';
+html+='<div class="controls"><button class="primary" data-live="publish" '+(source?'':'disabled')+'>현재 질문 투표 시작 / 재투표</button></div><p class="sub">'+(source?'현재 게임: '+esc(source.title)+' · 새 질문마다 시작 버튼을 누르세요.':'밸런스, 재판소, 온도차, 그린라이트, 신규 3개 게임에서 투표를 열 수 있습니다.')+'</p>';
+if(p){html+='<div class="prompt"><div class="meta">'+esc(p.title)+'</div><div class="story">'+esc(p.question)+'</div></div><p class="live-status">투표 '+p.votes.size+'/'+p.cap+'명 · '+(p.closed?'마감 · 결과 공개':'진행 중 · 결과 비공개')+'</p>';
+if(!p.closed){html+='<div class="controls"><button class="primary" data-live="reveal" '+(p.votes.size?'':'disabled')+'>투표 마감 및 결과 공개</button></div><details><summary>진행자 본인 투표 (1표)</summary><div class="controls">'+p.options.map((x,i)=>'<button data-live="hostvote" data-value="'+i+'" '+(p.votes.has('host')||p.votes.size>=p.cap?'disabled':'')+'>'+esc(x)+'</button>').join('')+'</div></details>'}else{const counts=tally(p);html+='<div class="grid">'+p.options.map((x,i)=>'<div class="tile"><strong>'+esc(x)+'</strong><span>'+counts[i]+'표 · '+Math.round(counts[i]/Math.max(1,p.votes.size)*100)+'%</span></div>').join('')+'</div>'}}
+}
+html+='<p class="hint">이름과 사진은 전송하지 않습니다. 투표는 이름이 아닌 임의 기기 토큰으로 중복 방지하며 집계만 화면에 표시합니다. 같은 브라우저 기준으로 한 표이며 기기 변경 등까지 완전히 막을 수는 없습니다. 방을 연 기기의 페이지를 유지하세요.</p>';el.innerHTML=html}
+function liveAction(e){const b=e.target.closest('button[data-live]');if(!b)return;const action=b.dataset.live,p=liveRoom?.poll;switch(action){
+case'start':startLive();return;
+case'end':if(confirm('방을 종료하고 투표를 지울까요?'))endLive();return;
+case'copy':{const field=$('liveLink');field.select();if(navigator.clipboard?.writeText)navigator.clipboard.writeText(field.value).then(()=>notify('참가 링크를 복사했습니다.')).catch(()=>notify('선택된 링크를 직접 복사해 주세요.'));else notify('선택된 링크를 직접 복사해 주세요.');return}
+case'publish':{const source=currentPoll();if(!liveRoom||!source)return;if(p&&!p.closed&&p.votes.size&&!confirm('진행 중인 투표를 초기화하고 새 질문을 열까요?'))return;liveRoom.poll={...source,id:randomHex(),cap:attendance,closed:false,votes:new Map()};liveBroadcast();return}
+case'reveal':if(p&&!p.closed&&p.votes.size){p.closed=true;liveBroadcast()}return;
+case'hostvote':if(p){const err=recordVote(p,'host',p.id,Number(b.dataset.value));if(err)notify(err);liveBroadcast()}return}}
+$('livePanel').addEventListener('click',liveAction);
+$('liveBtn').onclick=()=>{livePanelOpen=!livePanelOpen;renderLive();if(livePanelOpen)$('livePanel').scrollIntoView({behavior:'smooth',block:'start'})};
+const baseRender=render;render=function(){baseRender();renderLive()};
+let guestPeer=null,guestConn=null,guestPoll=null,guestStatus='연결 중…',guestPending=false,guestAttempt=0,guestRoom=null;
+function guestDevice(){try{let d=localStorage.getItem('afterhours.vote.device');if(!validToken(d)){d=randomHex();localStorage.setItem('afterhours.vote.device',d)}return d}catch{return randomHex()}}
+let guestToken=null;
+function renderGuest(){const root=$('guestRoot'),p=guestPoll;let html='<section class="screen"><div class="eyebrow">AFTER HOURS · PARTICIPANT</div><h1>익명 투표</h1><p class="live-status">'+esc(guestStatus)+'</p>';
+if(!guestConn?.open){html+='<button class="primary" data-guest="reconnect">다시 연결</button>'}
+if(p){html+='<div class="prompt"><div class="meta">'+esc(p.title)+'</div><div class="question">'+esc(p.question)+'</div></div><div class="options">'+p.options.map((x,i)=>'<button class="choice '+(p.mine===i?'selected':'')+'" data-guest="vote" data-value="'+i+'" '+(!guestConn?.open||p.closed||p.mine!==null||guestPending||p.total>=p.cap?'disabled':'')+'><strong>'+esc(x)+'</strong>'+(p.mine===i?'<small>내 선택</small>':'')+(p.closed&&p.counts?'<span class="count">'+p.counts[i]+'표</span>':'')+'</button>').join('')+'</div><p class="live-status">'+(p.closed?'투표 종료 · 결과 공개':p.mine!==null?'투표 완료! 결과를 기다려 주세요.':guestPending?'투표 전송 중…':'한 가지를 선택하세요.')+' · '+p.total+'/'+p.cap+'명</p>'}else if(guestConn?.open){html+='<p>진행자가 질문을 시작하면 자동으로 표시됩니다.</p>'}
+html+='<p class="hint">이름을 입력하지 않습니다. 진행자가 공개하기 전에는 개인별 선택이나 득표 분포가 다른 참가자에게 표시되지 않습니다.</p></section>';root.innerHTML=html}
+async function connectGuest(){const attempt=++guestAttempt;try{guestPeer?.destroy()}catch{}guestPeer=null;guestConn=null;guestPoll=null;guestPending=false;guestStatus='진행자와 연결 중…';renderGuest();
+try{const Peer=await loadPeer();if(attempt!==guestAttempt)return;const peer=new Peer({debug:0});guestPeer=peer;
+const fail=msg=>{if(attempt!==guestAttempt)return;guestStatus=msg;guestPending=false;try{guestConn?.close()}catch{}guestConn=null;renderGuest()};
+const timeout=setTimeout(()=>{if(attempt===guestAttempt&&!guestConn?.open)fail('연결 시간 초과. 같은 Wi-Fi에서 다시 시도해 주세요.')},20000);
+peer.on('open',()=>{if(attempt!==guestAttempt)return;const c=peer.connect(guestRoom.id,{reliable:true,serialization:'json'});guestConn=c;c.on('open',()=>{if(attempt!==guestAttempt)return;clearTimeout(timeout);guestStatus='방에 입장 중…';sendSafe(c,{type:'join',secret:guestRoom.secret,device:guestToken});renderGuest()});c.on('data',msg=>{if(attempt!==guestAttempt||!msg||typeof msg!=='object')return;if(msg.type==='state'){guestPoll=msg.poll;guestPending=false;guestStatus='연결 완료';renderGuest()}else if(msg.type==='error'){guestStatus=String(msg.message||'투표 오류');guestPending=false;if(Object.hasOwn(msg,'poll'))guestPoll=msg.poll;renderGuest()}});c.on('close',()=>{if(attempt===guestAttempt){guestConn=null;guestPending=false;guestStatus='진행자와 연결이 끊겼습니다. 다시 연결하세요.';renderGuest()}});c.on('error',()=>fail('연결 오류. 다시 연결해 주세요.'))});
+peer.on('error',e=>{clearTimeout(timeout);fail('연결 실패: '+String(e.type||'network')+' · 진행자 방이 열려 있는지 확인하세요.')});
+}catch(e){if(attempt===guestAttempt){guestStatus=e.message;renderGuest()}}}
+$('guestRoot').addEventListener('click',e=>{const b=e.target.closest('button[data-guest]');if(!b)return;if(b.dataset.guest==='reconnect'){connectGuest();return}if(b.dataset.guest==='vote'&&guestConn?.open&&guestPoll&&!guestPoll.closed&&guestPoll.mine===null&&!guestPending){guestPending=true;sendSafe(guestConn,{type:'vote',round:guestPoll.id,option:Number(b.dataset.value)});renderGuest();setTimeout(()=>{if(guestPending){guestPending=false;guestStatus='응답이 지연되었습니다. 연결을 확인하세요.';sendSafe(guestConn,{type:'sync'});renderGuest()}},5000)}});
+function initLiveGuest(){const m=location.hash.match(/^#join=(afterhours-[a-f0-9]{32})\.([a-f0-9]{32})$/);if(!m)return;guestRoom={id:m[1],secret:m[2]};guestToken=guestDevice();document.body.classList.add('live-guest-mode');$('guestRoot').hidden=false;connectGuest()}
+initLiveGuest();
+
 </script></body></html>
